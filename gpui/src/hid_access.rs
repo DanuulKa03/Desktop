@@ -578,14 +578,12 @@ mod imp {
         has_mouse_interface, rule, usb_device,
     };
 
-    /// The `/dev/hidraw*` nodes of USB mice, keyboards and receivers, and the
-    /// GoXLR's USB node while its plugin is on, that OpenMouse Desktop cannot
-    /// open for reading and writing. Empty when all are reachable or none are
-    /// plugged in.
-    pub fn blocked_devices() -> Vec<String> {
-        let entries = fs::read_dir("/sys/class/hidraw").into_iter().flatten();
+    // Cache the USB classification only for this scan. Sibling nodes can have
+    // different permissions and the kernel can reassign them on reconnect.
+    pub(super) fn blocked_hidraw(sysfs: &Path, can_access: impl Fn(&Path) -> bool) -> Vec<String> {
+        let entries = fs::read_dir(sysfs).into_iter().flatten();
         let mut devices = HashMap::new();
-        let mut blocked: Vec<String> = entries
+        entries
             .flatten()
             .filter(|entry| {
                 usb_device(&entry.path()).is_some_and(|usb| {
@@ -597,9 +595,17 @@ mod imp {
                 })
             })
             .map(|entry| Path::new("/dev").join(entry.file_name()))
-            .filter(|node| !accessible(node))
+            .filter(|node| !can_access(node))
             .map(|node| node.display().to_string())
-            .collect();
+            .collect()
+    }
+
+    /// The `/dev/hidraw*` nodes of USB mice, keyboards and receivers, and the
+    /// GoXLR's USB node while its plugin is on, that OpenMouse Desktop cannot
+    /// open for reading and writing. Empty when all are reachable or none are
+    /// plugged in.
+    pub fn blocked_devices() -> Vec<String> {
+        let mut blocked = blocked_hidraw(Path::new("/sys/class/hidraw"), accessible);
         if crate::macro_runner::plays_macros() && !accessible(Path::new("/dev/uinput")) {
             blocked.push("/dev/uinput".to_string());
         }
@@ -699,6 +705,50 @@ pub use imp::{blocked_devices, install_rule, rule_needs_update};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_receiver_can_have_a_blocked_control_node_beside_an_accessible_pointer() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("openmouse-receiver-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let sysfs = root.join("hidraw");
+        let usb = root.join("1-1");
+        fs::create_dir(&usb).unwrap();
+        fs::write(usb.join("bNumInterfaces"), "2").unwrap();
+        // Model the two interfaces of the Ulta receiver. Use only the mouse
+        // and keyboard collections so both helpers must parse the descriptors.
+        for (index, usage) in [0x02u8, 0x06].into_iter().enumerate() {
+            let interface = usb.join(format!("1-1:1.{index}"));
+            let device = interface.join("hid");
+            fs::create_dir_all(&device).unwrap();
+            fs::write(interface.join("bInterfaceClass"), "03").unwrap();
+            fs::write(interface.join("bInterfaceProtocol"), "00").unwrap();
+            fs::write(device.join("report_descriptor"), [0x05, 0x01, 0x09, usage, 0xa1, 0x01, 0xc0]).unwrap();
+            let node = sysfs.join(format!("hidraw{index}"));
+            fs::create_dir_all(&node).unwrap();
+            symlink(device, node.join("device")).unwrap();
+        }
+
+        let control = sysfs.join("hidraw1");
+        for helper in [HELPER, HELPER_KEYBOARD] {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", helper, "openmouse-test"])
+                .arg(&control)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let scan = |denied: &str| imp::blocked_hidraw(&sysfs, |node| node != Path::new(denied));
+        assert_eq!(scan("/dev/hidraw1"), ["/dev/hidraw1"]);
+        fs::rename(&control, root.join("disconnected")).unwrap();
+        assert!(scan("/dev/hidraw1").is_empty());
+        fs::rename(root.join("disconnected"), sysfs.join("hidraw7")).unwrap();
+        assert_eq!(scan("/dev/hidraw7"), ["/dev/hidraw7"]);
+        assert!(imp::blocked_hidraw(&sysfs, |_| true).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn goxlr_usb_nodes_come_from_the_sysfs_bus_and_device_numbers() {
